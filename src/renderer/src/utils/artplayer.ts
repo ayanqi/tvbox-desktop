@@ -1,14 +1,10 @@
 import Artplayer from 'artplayer'
 import Hls from 'hls.js'
 import { isHls } from '@/utils/media'
+import { attachHlsAdSkip, findHlsAdRanges } from '@/utils/hls-ad-skip'
 
-/**
- * Artplayer 的构造被播放页（点播）和直播页共用，所以抽到这里。
- * 最容易踩的坑写在下面 createArt 里。
- */
-
-/** 给 hls.js 的分片请求带上 Referer：不少 CDN 会校验来源 */
-function makeM3u8Loader(referer?: string) {
+/** Artplayer 的构造由点播页和直播页共用。 */
+function makeM3u8Loader(referer?: string, live = false) {
   return function playM3u8(video: HTMLVideoElement, url: string, art: Artplayer): void {
     const host = art as Artplayer & { hls?: Hls }
     if (host.hls) {
@@ -19,11 +15,7 @@ function makeM3u8Loader(referer?: string) {
       const hls = new Hls({
         maxBufferLength: 30,
         manifestLoadingTimeOut: 15000,
-        // 默认 abrEwmaDefaultEstimate 是 500kbps：多档直播会先从最低档起播，
-        // 糊着放好几秒才慢慢往上爬。实测公开 IPTV 的 master 播放列表里
-        // 多档的虽然只占少数，但档位差距能到 3 倍（691k–2231k），值得起播就给足。
         abrEwmaDefaultEstimate: 4_000_000,
-        // 直播断流大多是短暂丢包，多给几次重试
         manifestLoadingMaxRetry: 3,
         levelLoadingMaxRetry: 4,
         fragLoadingMaxRetry: 4,
@@ -37,13 +29,27 @@ function makeM3u8Loader(referer?: string) {
             }
           : undefined
       })
-      hls.loadSource(url)
-      hls.attachMedia(video)
       host.hls = hls
+
+      // 修改说明：仅对点播启用已确认的广告分片跳过，不修改原始清单。
+      if (!live) {
+        let stopAdSkip: (() => void) | undefined
+        const clearAdSkip = (): void => {
+          stopAdSkip?.()
+          stopAdSkip = undefined
+        }
+        hls.on(Hls.Events.LEVEL_LOADED, (_event, { details }) => {
+          clearAdSkip()
+          if (details.live || !details.m3u8 || !details.url) return
+          const ranges = findHlsAdRanges(details.m3u8, details.url)
+          if (ranges.length > 0) stopAdSkip = attachHlsAdSkip(video, ranges)
+        })
+        // 切集会销毁旧 Hls，顺便移除旧视频时间监听。
+        hls.on(Hls.Events.DESTROYING, clearAdSkip)
+      }
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
         if (data.levels.length < 2) return
-        // 挑分辨率最高的那一档（height 优先，其次码率），而不是简单地取最后一档
         let best = 0
         let bestScore = (data.levels[0].height ?? 0) * 1e6 + (data.levels[0].bitrate ?? 0)
         for (let i = 1; i < data.levels.length; i++) {
@@ -53,15 +59,13 @@ function makeM3u8Loader(referer?: string) {
             bestScore = score
           }
         }
-        // 用 nextLevel 而不是 currentLevel：currentLevel 会把 ABR 钉死在这一档，
-        // nextLevel 只影响下一片，网速跟不上时 ABR 还能自己降回来。
+        // 只调整下一片，保留 ABR 自适应。
         if (best > 0) hls.nextLevel = best
       })
 
       let recovered = 0
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return
-        // 直播流断线是常态，先自己救两次，救不回来才告诉用户
         if (recovered < 2) {
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
             recovered++
@@ -76,7 +80,15 @@ function makeM3u8Loader(referer?: string) {
         }
         art.notice.show = `播放出错：${data.details}`
       })
-      art.on('destroy', () => hls.destroy())
+      art.on('destroy', () => {
+        // 同一个 Artplayer 切集后，不重复销毁已经销毁的旧实例。
+        if (host.hls !== hls) return
+        host.hls = undefined
+        hls.destroy()
+      })
+      // 先注册监听，再加载清单，避免漏掉媒体子清单事件。
+      hls.loadSource(url)
+      hls.attachMedia(video)
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = url
     } else {
@@ -90,7 +102,7 @@ export interface ArtOptions {
   referer?: string
   accent?: string
   poster?: string
-  /** 直播源通常没有时长/倍速的意义 */
+  /** 直播源通常没有时长或倍速的意义。 */
   live?: boolean
 }
 
@@ -99,12 +111,9 @@ export function createArt(el: HTMLDivElement, opts: ArtOptions): Artplayer {
   return new Artplayer({
     container: el,
     url: opts.url,
-    // type / customType / poster 都只在有值时才传。
-    // Artplayer 的 option 校验器（artplayer.mjs 的 scheme 表）要求这几项必须是字符串，
-    // 显式传 undefined 会直接抛 `'option.type' require 'string' type, but got 'undefined'`
-    // 或 `'option.poster' ...`，而 React 没有错误边界时会把整棵组件树卸载 —— 整页白屏。
+    // Artplayer 的选项校验不接受显式传入 undefined。
     ...(opts.poster ? { poster: opts.poster } : {}),
-    ...(hls ? { type: 'm3u8' as const, customType: { m3u8: makeM3u8Loader(opts.referer) } } : {}),
+    ...(hls ? { type: 'm3u8' as const, customType: { m3u8: makeM3u8Loader(opts.referer, opts.live) } } : {}),
     autoplay: true,
     volume: 0.8,
     pip: true,
