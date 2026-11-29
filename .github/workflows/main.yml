@@ -36,13 +36,21 @@ jobs:
             }
           }
 
-      - name: Upload Windows packages
+      # 修改说明：EXE 安装包和免安装 ZIP 分开上传。
+      - name: Upload EXE installer
         uses: actions/upload-artifact@v4
         with:
-          name: TVBox-Desktop-Windows-${{ github.run_number }}
-          path: |
-            release/*.exe
-            release/*.zip
+          name: TVBox-Desktop-Installer-EXE-${{ github.run_number }}
+          path: release/*.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: TVBox-Desktop-Portable-ZIP-${{ github.run_number }}
+          path: release/*.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
