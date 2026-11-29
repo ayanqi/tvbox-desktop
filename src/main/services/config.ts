@@ -11,11 +11,7 @@ import type {
 } from '@shared/types'
 import { fetchJson } from './http'
 
-/**
- * 配置解析层：同时吃 TVBox 兼容方言与本项目简洁方言。
- * 设计原则是「只做覆盖不做新增语义」——扩展字段对安卓 TVBox 无副作用。
- */
-
+/** 配置解析层：原样读取 TVBox 订阅，保留桌面版自定义格式。 */
 const STRING_TYPE_MAP: Record<string, SiteType> = {
   cms: 3,
   maccms: 3,
@@ -35,7 +31,7 @@ const STRING_TYPE_MAP: Record<string, SiteType> = {
   other: 2
 }
 
-/** 稳定短哈希，用于在没有 key 时生成站点标识 */
+/** 稳定短哈希，用于在没有 key 时生成站点标识。 */
 function shortHash(input: string): string {
   let h = 0x811c9dc5
   for (let i = 0; i < input.length; i++) {
@@ -49,27 +45,28 @@ function normalizeApi(raw: string): string {
   const api = (raw ?? '').trim()
   if (!api) return ''
   if (/^https?:\/\//i.test(api)) return api
-  if (/^(proxy|file|assets|clan|to)`?:\/\//i.test(api)) return api
-  // 形如 cms1.example.com/api.php/provide/vod/ 的裸域名
+  if (/^(proxy|file|assets|clan|to):\/\//i.test(api)) return api
+  // 修改说明：使用纯 URL，去掉聊天粘贴混入的 HTML 和反引号。
   if (/^[\w.-]+\.[a-z]{2,}/i.test(api)) return `https://${api}`
   return api
 }
 
-function normalizeType(raw: unknown, api: string, rules?: HtmlRules): SiteType {
-  if (typeof raw === 'number' && [0, 1, 2, 3, 4].includes(raw)) return raw as SiteType
-  if (typeof raw === 'string') {
-    const key = raw.trim().toLowerCase()
-    if (key) {
-      const mapped = STRING_TYPE_MAP[key]
-      if (mapped !== undefined) return mapped
-      const asNum = Number(key)
-      if (Number.isInteger(asNum) && asNum >= 0 && asNum <= 4) return asNum as SiteType
-      // 配置里明确写了类型但我们不认识：如实标成「未知」，
-      // 不要偷偷降级成 type=4（CMS 变体），否则 UI 会给出错误的可用性承诺。
-      return 2
+function normalizeType(raw: unknown, api: string, rules?: HtmlRules, desktopFormat = false): SiteType {
+  const key = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (key && Object.prototype.hasOwnProperty.call(STRING_TYPE_MAP, key)) return STRING_TYPE_MAP[key]
+
+  const numeric = typeof raw === 'number' ? raw : key ? Number(key) : NaN
+  if (Number.isInteger(numeric) && numeric >= 0 && numeric <= 4) {
+    // 修改说明：普通 TVBox 的 HTTP JSON 站点用 type 1，内部交给现有 CMS 服务（3）。
+    // 保留显式桌面格式及有列表/搜索选择器的旧网页站，不改远端订阅原文。
+    if (numeric === 1 && !desktopFormat && !rules?.list && !rules?.search && /^https?:\/\//i.test(api)) {
+      return 3
     }
+    return numeric as SiteType
   }
-  // 完全没有类型信息时才按内容猜测
+  if (key) return 2
+
+  // 没有类型信息时保留原来的推断方式。
   if (rules && (rules.list || rules.search)) return 1
   if (/provide\/vod|api\.php|\/vod\//i.test(api)) return 3
   if (api) return 4
@@ -117,6 +114,8 @@ export interface SiteNormalizeContext {
   sourceId: string
   sourceName: string
   defaults?: { timeout?: number; header?: Record<string, string> }
+  /** 修改说明：由配置顶层标记决定是否保留桌面数字类型。 */
+  desktopFormat?: boolean
 }
 
 export function normalizeSite(input: unknown, ctx: SiteNormalizeContext): Site | null {
@@ -127,7 +126,7 @@ export function normalizeSite(input: unknown, ctx: SiteNormalizeContext): Site |
   if (!name && !api) return null
 
   const rules = normalizeRules(raw.rules ?? raw.ext?.rules)
-  const type = normalizeType(raw.type, api, rules)
+  const type = normalizeType(raw.type, api, rules, ctx.desktopFormat)
   const key = String(raw.key ?? raw.id ?? `csp_${shortHash(`${name}|${api}`)}`).trim()
 
   const site: Site = {
@@ -158,7 +157,6 @@ export function normalizeSite(input: unknown, ctx: SiteNormalizeContext): Site |
   }
   if (!Object.keys(site.header ?? {}).length) delete site.header
 
-  // 桌面端不支持的能力，显式标注原因，UI 上灰显而不是静默丢弃
   if (!site.api || /^(proxy|assets|file|clan|to):/i.test(site.api)) {
     site.unsupported = '该站点依赖内置 Spider 或本地资源，桌面端无法直接请求'
     site.searchable = false
@@ -227,7 +225,7 @@ function normalizeHeaderRules(raw: unknown): HeaderRule[] {
     .filter((x): x is HeaderRule => x !== null)
 }
 
-/** 把任意一份配置 JSON 归一化成内部结构 */
+/** 把配置 JSON 归一化成内部结构，保留原文。 */
 export function parseConfig(rawInput: unknown, ctx: SiteNormalizeContext): ParsedConfig {
   const raw = (rawInput ?? {}) as Record<string, any>
   const ext = (raw.tvboxDesktop ?? {}) as Record<string, any>
@@ -241,11 +239,17 @@ export function parseConfig(rawInput: unknown, ctx: SiteNormalizeContext): Parse
     }
   }
 
+  // 修改说明：URL 和本地文件使用同一个格式判断，不要求 TVBox 订阅添加标记。
+  const siteCtx: SiteNormalizeContext = {
+    ...ctx,
+    defaults,
+    desktopFormat: raw.format === 'tvbox-desktop/1'
+  }
   const sitesRaw = Array.isArray(raw.sites) ? raw.sites : []
   const seen = new Set<string>()
   const sites: Site[] = []
   for (const item of sitesRaw) {
-    const site = normalizeSite(item, { ...ctx, defaults })
+    const site = normalizeSite(item, siteCtx)
     if (!site) continue
     if (seen.has(site.key)) continue
     seen.add(site.key)
@@ -267,7 +271,7 @@ export function parseConfig(rawInput: unknown, ctx: SiteNormalizeContext): Parse
   }
 }
 
-/** 拉取（或读取本地）一份配置源，返回归一化结果 */
+/** 拉取或读取本地配置，再统一归一化。 */
 export async function loadConfigSource(
   source: Pick<ConfigSource, 'id' | 'name' | 'url' | 'kind'>,
   timeout = 20
