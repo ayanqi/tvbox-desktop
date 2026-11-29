@@ -1,0 +1,48 @@
+name: Build Windows EXE
+
+# Manual build only. Build the branch selected in the Actions UI.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Windows installer and portable ZIP
+        run: npm run build:win -- --publish never
+
+      - name: Verify Windows packages exist
+        shell: pwsh
+        run: |
+          foreach ($extension in @('exe', 'zip')) {
+            if (-not (Get-ChildItem -LiteralPath release -File -Filter "*.$extension")) {
+              throw "No .$extension package was generated in release/."
+            }
+          }
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: TVBox-Desktop-Windows-${{ github.run_number }}
+          path: |
+            release/*.exe
+            release/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
