@@ -22,7 +22,15 @@ export function Poster({ src, name, className = '' }: PosterProps): JSX.Element 
   return (
     <div className={`poster ${className}`}>
       {usable ? (
-        <img src={src} alt="" loading="lazy" draggable={false} onError={() => setFailed(true)} />
+        <img
+          src={src}
+          alt=""
+          loading="lazy"
+          draggable={false}
+          // 修改说明：封面随卡片等比缩放，完整显示，不裁边。
+          style={{ width: '100%', height: '100%', objectFit: 'contain', objectPosition: 'center' }}
+          onError={() => setFailed(true)}
+        />
       ) : (
         <span className="poster-fallback">{(name || '?').trim().slice(0, 1)}</span>
       )}
